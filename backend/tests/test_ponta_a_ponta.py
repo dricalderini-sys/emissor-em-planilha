@@ -1079,6 +1079,32 @@ def test_servico_que_a_prefeitura_nao_administra(api, sim, pfx_bytes, nfse_exemp
     assert api.post("/api/tabela/validar", json={"linha_ids": ids}).json()["avisos"] == []  # falha guardada 5 min
 
 
+def test_conferencia_com_codigo_municipal(api, sim, pfx_bytes, nfse_exemplo_bytes):
+    """Prefeitura que cadastrou o serviço só com o desdobramento (06.04.01.604): sem o falso aviso de E0312."""
+    _onboarding(api, pfx_bytes, nfse_exemplo_bytes)
+    fiscal = api.get("/api/config").json()["fiscal"]
+    c_trib, mun = fiscal["c_trib_nac"], fiscal["c_mun_emissor"]
+    sim.so_desdobramento[(mun, c_trib)] = "604"
+    parametros.limpar_cache()
+    ids = _linhas(api, [{"nome": "A", "documento": TOMADOR_CNPJ, "valor": "10", "descricao": "a"}])
+
+    # Sem o código municipal na tributação: o .000 não existe e o aviso sugere informar o código municipal.
+    r = api.post("/api/config/conferir-servico", json={"c_trib_nac": c_trib}).json()
+    assert r["situacao"] == "nao_encontrado" and "código municipal" in r["mensagem"], r
+
+    # Com o 604 na tributação padrão: a consulta usa 06.04.01.604 (formato do ADN real) e encontra.
+    assert api.put("/api/config", json={"fiscal": {**fiscal, "c_trib_mun": "604"}}).status_code == 200
+    r = api.post("/api/config/conferir-servico", json={"c_trib_nac": c_trib, "c_trib_mun": "604"}).json()
+    assert r["situacao"] == "encontrado" and r["mensagem"].count(".604") == 1, r
+    assert any(re.search(r"\.\d{2}\.604/\d{4}-\d{2}-\d{2}/aliquota$", c) for c in sim.chamadas), sim.chamadas
+    val = api.post("/api/tabela/validar", json={"linha_ids": ids}).json()
+    assert val["avisos"] == [] and val["linhas"][0]["erros"] == [], val
+    regras = api.post(
+        "/api/config/regras-prefeitura", json={"tributacao": {"c_trib_nac": c_trib, "c_trib_mun": "604"}}
+    ).json()
+    assert regras["historico_aliquotas"], regras  # histórico também pelo desdobramento
+
+
 def test_regras_da_prefeitura(api, sim, pfx_bytes, nfse_exemplo_bytes):
     """Retenção, regime especial, alíquota e benefício cadastrados pela prefeitura: avisos que não bloqueiam."""
     _onboarding(api, pfx_bytes, nfse_exemplo_bytes)
@@ -1237,6 +1263,122 @@ def test_variaveis_na_descricao_e_relatorio(api, sim, pfx_bytes, nfse_exemplo_by
     assert cancelada["Situação"] == "Cancelada" and cancelada["Valor do serviço"] == 300
     assert api.get("/api/emissoes/relatorio", params={"status": "rejeitada"}).status_code == 400
     assert api.get("/api/emissoes/relatorio", params={"formato": "pdf"}).status_code == 400
+
+
+def test_locacao_de_imoveis_na_planilha_e_na_avulsa(api, sim, pfx_bytes, nfse_exemplo_bytes):
+    """Locação de imóvel (99.03, NT 009) em lote pela planilha e pela nota avulsa, com o relatório de IBS/CBS."""
+    _onboarding(api, pfx_bytes, nfse_exemplo_bytes)
+    _regime(api, op_simp_nac="1", reg_ap_trib_sn=None, p_tot_trib_sn=None)
+    dados = {
+        "c_trib_nac": "990301",
+        "c_trib_mun": None,
+        "c_nbs": "110022000",
+        "trib_issqn": "1",
+        "ibscbs": True,
+        "ibscbs_c_ind_op": "020101",
+        "ibscbs_c_class_trib": "200027",
+        "cst_pis_cofins": "01",
+        "p_aliq_pis": "0,65",
+        "p_aliq_cofins": "3",
+    }
+    r = api.post("/api/tributacoes", json={"nome": "Aluguéis", "dados": dados})
+    assert r.status_code == 400 and "E0532" in r.text  # 99.xx sem ISSQN
+    t = api.post("/api/tributacoes", json={"nome": "Aluguéis", "dados": dados | {"trib_issqn": "4"}}).json()
+    aba = api.post("/api/abas", json={"nome": "Aluguéis", "tributacao_id": t["id"]}).json()
+    imovel = {
+        "cep": "88010400",
+        "logradouro": "Rua das Flores",
+        "numero": "120",
+        "bairro": "Centro",
+        "insc_imob_fisc": "123456",
+        "venc": "10",
+        "iptu": "150,00",
+        "condominio": "400",
+    }
+    ids = _linhas(
+        api,
+        [
+            {"nome": "X", "documento": TOMADOR_CNPJ, "valor": "3000", "descricao": "Aluguel {mes}", "locacao": imovel},
+            {"nome": "Y", "documento": TOMADOR_CPF, "valor": "1000", "descricao": "Aluguel", "locacao": {}},
+        ],
+        aba["id"],
+    )
+    linhas = api.get("/api/tabela", params={"aba_id": aba["id"]}).json()["linhas"]
+    assert linhas[0]["locacao"]["iptu"] == "150,00" and linhas[1]["locacao"] is None
+    v = api.post("/api/tabela/validar", json={"linha_ids": ids}).json()["linhas"]
+    assert v[0]["erros"] == []
+    assert any("CEP do imóvel" in e for e in v[1]["erros"])
+
+    # Exportar e importar a aba levam as colunas do imóvel.
+    xlsx = api.get("/api/tabela/exportar", params={"aba_id": aba["id"]}).content
+    cab = next(load_workbook(io.BytesIO(xlsx)).active.iter_rows(values_only=True))
+    assert "CEP do imóvel" in cab and "IPTU" in cab and "Condomínio" in cab
+    r = api.post(
+        "/api/tabela/importar",
+        params={"aba_id": aba["id"], "modo": "substituir"},
+        files={"arquivo": ("aluguel.xlsx", xlsx)},
+    )
+    assert r.status_code == 200, r.text
+    linhas = r.json()["linhas"]
+    assert linhas[0]["locacao"]["cep"] == "88010400" and linhas[0]["locacao"]["iptu"] == "150,00"
+
+    lote = _emitir(api, [linhas[0]["id"]])
+    doc = _conferir_nota(api, sim, lote["emissoes"][0], documento=TOMADOR_CNPJ, valor="3000.00")
+    assert doc.dps("serv/cServ/cTribNac") == "990301" and doc.dps("valores/trib/tribMun/tribISSQN") == "4"
+    assert doc.dps("IBSCBS/imovel/gLocacao/vTotOper") == "3000.00"
+    assert doc.dps("IBSCBS/imovel/gUnidImob/end/CEP") == "88010400"
+    assert doc.t("IBSCBS/valores/vCalcAjusteBCLocImoveis") == "550.00"
+    # vBC = 3000 - 550 (IPTU + condomínio) - PIS 19,50 - COFINS 90,00
+    assert doc.t("IBSCBS/valores/vBC") == "2340.50"
+
+    # Nota avulsa com copropriedade: o valor da nota é a parte do locador.
+    nota = {
+        "nome": "PESSOA FISICA",
+        "documento": TOMADOR_CPF,
+        "valor": "1500",
+        "descricao": "Aluguel da sala",
+        "tributacao_id": t["id"],
+        "locacao": {"c_cib": "12345678", "p_copropriedade": "50", "condominio": "200"},
+    }
+    assert api.post("/api/avulsa/validar", json=nota).json()["linhas"][0]["erros"] == []
+    r = api.post("/api/avulsa", json=nota)
+    assert r.status_code == 200, r.text
+    api.worker.processar_lote(r.json()["id"])
+    e = api.get(f"/api/lotes/{r.json()['id']}").json()["emissoes"][0]
+    doc = _conferir_nota(api, sim, e, documento=TOMADOR_CPF, valor="1500.00")
+    assert doc.dps("IBSCBS/imovel/gLocacao/vTotOper") == "3000.00"
+    assert doc.dps("IBSCBS/imovel/gUnidImob/cCIB") == "12345678"
+    assert doc.t("IBSCBS/valores/vCalcAjusteBCLocImoveis") == "100.00"
+    assert api.get(f"/api/emissoes/{e['id']}/copia").json()["nota"]["locacao"]["p_copropriedade"] == "50"
+
+    # Relatório: valor da operação, ajustes, base, IBS e CBS por nota.
+    wb = load_workbook(io.BytesIO(api.get("/api/emissoes/relatorio").content))
+    notas = list(wb["Notas"].iter_rows(values_only=True))
+    rel = [dict(zip(notas[0], ln, strict=True)) for ln in notas[1:]]
+    primeira = next(ln for ln in rel if ln["CNPJ/CPF"] == formatar_documento(TOMADOR_CNPJ))
+    assert primeira["Valor total da operação (imóvel)"] == 3000
+    assert primeira["Ajustes da base do IBS/CBS"] == 550 and primeira["Base do IBS/CBS"] == 2340.5
+    assert primeira["IBS"] and primeira["CBS"] and primeira["cClassTrib"] == "200027"
+    segunda = next(ln for ln in rel if ln["CNPJ/CPF"] == formatar_documento(TOMADOR_CPF))
+    assert segunda["Copropriedade (%)"] == 50
+
+    # Onboarding com as notas de aluguel: a tributação e o imóvel de cada nota vêm para a tabela sugerida.
+    xmls = [
+        ("arquivos", (f"{x['id']}.xml", api.get(f"/api/emissoes/{x['id']}/xml").content, "application/xml"))
+        for x in (lote["emissoes"][0], e)
+    ]
+    r = api.post("/api/onboarding/xmls", files=xmls).json()
+    assert r["fiscal"]["c_trib_nac"] == "990301" and r["fiscal"]["trib_issqn"] == "4"
+    assert r["fiscal"]["ibscbs"] and r["fiscal"]["ibscbs_c_ind_op"] == "020101"
+    sugeridas = {ln["documento"]: ln["locacao"] for ln in r["linhas_sugeridas"]}
+    assert sugeridas[TOMADOR_CNPJ]["cep"] == "88010400" and sugeridas[TOMADOR_CNPJ]["iptu"] == "150,00"
+    assert sugeridas[TOMADOR_CPF] == {
+        "c_cib": "12345678",
+        "p_copropriedade": "50,00",
+        "v_tot_oper": "3000,00",
+        "condominio": "200,00",
+        "c_mun": sugeridas[TOMADOR_CPF]["c_mun"],
+    }
 
 
 def test_todas_as_rotas(api, sim, chamadas, pfx_bytes, nfse_exemplo_bytes):
@@ -1401,6 +1543,11 @@ def test_todas_as_rotas(api, sim, chamadas, pfx_bytes, nfse_exemplo_bytes):
     assert len(zipfile.ZipFile(io.BytesIO(z.content)).namelist()) == 2
     rel = ok(api.get("/api/emissoes/relatorio", params={"formato": "csv"}))
     assert rel.content.decode("utf-8-sig").count("\n") == 3  # cabeçalho + 2 notas
+    sel = ok(api.post("/api/emissoes/relatorio", json={"ids": [itens[0]["id"], itens[0]["id"]], "formato": "csv"}))
+    assert sel.content.decode("utf-8-sig").count("\n") == 2  # cabeçalho + a nota marcada (repetida entra uma vez)
+    assert "selecionadas" in sel.headers["content-disposition"]
+    ok(api.post("/api/emissoes/relatorio", json={"ids": []}), 400)
+    ok(api.post("/api/emissoes/relatorio", json={"ids": [itens[0]["id"]], "formato": "pdf"}), 400)
     assert sim.rejeicoes == []
 
     # API de integração e webhooks

@@ -22,7 +22,7 @@ import re
 import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -133,6 +133,9 @@ class SefinSimulada:
         self.fora_do_ar: bool = False  # 503 em tudo
         # (município, cTribNac) que a prefeitura não administra: E0312 na emissão e nada na parametrização.
         self.servicos_nao_administrados: set[tuple[str, str]] = set()
+        # (município, cTribNac) → cTribMun: a prefeitura cadastrou o serviço só com o desdobramento municipal
+        # (06.04.01.604 em Barretos, ADN real em 25/11/2026): ``.000`` responde 404 e outro desdobramento também.
+        self.so_desdobramento: dict[tuple[str, str], str] = {}
         # Parametrização do município no ADN (formato conferido no ADN real em 15/11/2026):
         # município → [(descrição, tiposRetencao, [cTribNac])] das retenções municipais
         self.retencoes: dict[str, list[tuple[str, list[int], list[str]]]] = {}
@@ -231,6 +234,17 @@ class SefinSimulada:
                 return self._rejeitar("E0959", "CST do IBS/CBS incompatível com a classificação tributária.")
             if not t("serv/cServ/cNBS"):
                 return self._rejeitar("E0322", "Código NBS obrigatório quando o grupo IBS/CBS é informado.")
+        if (t("serv/cServ/cTribNac") or "").startswith("9903"):
+            if t("valores/trib/tribMun/tribISSQN") != "4":
+                return self._rejeitar("E0532", "O campo que informa sobre a tributação do ISSQN deve ser 4.")
+            if inf.find(f"{N}IBSCBS/{N}imovel/{N}gLocacao") is None:
+                return self._rejeitar("E0937", "Grupo gLocacao deve ser informado.")
+            p_cop = Decimal(t("IBSCBS/imovel/gLocacao/pCopropriedade"))
+            esperado = (Decimal(t("IBSCBS/imovel/gLocacao/vTotOper")) * p_cop / 100).quantize(DOIS, ROUND_HALF_EVEN)
+            if abs(esperado - Decimal(t("valores/vServPrest/vServ"))) > Decimal("0.01"):
+                return self._rejeitar("E0433", "Para locações o valor do serviço deve ser vTotOper x pCopropriedade.")
+            if not (t("IBSCBS/cIndOp") or "").startswith("02"):
+                return self._rejeitar("E0902", "O código indicador da operação deve ser qualquer 02XXXX.")
         if (t("valores/trib/tribMun/tribISSQN") == "2") != bool(t("valores/trib/tribMun/tpImunidade")):
             return self._rejeitar(
                 "E0592", "O tipo de imunidade é obrigatório e deve ser informado somente com imunidade."
@@ -391,7 +405,20 @@ class SefinSimulada:
             sub(val, "vTotalRet", _q(v_total_ret))
         sub(val, "vLiq", _q(v_liq))
         if inf_dps.find(f"{N}IBSCBS") is not None:
-            self._ibscbs(sub(inf, "IBSCBS"), sub, c_loc, nome_mun, v_serv - v_iss, v_liq)
+            # Locação (99.03): vBC = vServ - descIncond - vCalcAjusteBCLocImoveis - vISSQN - vPIS - vCOFINS (até 2026)
+            ajuste_loc = None
+            if inf_dps.find(f"{N}IBSCBS/{N}imovel/{N}gLocacao") is not None:
+                p_cop = Decimal(t("IBSCBS/imovel/gLocacao/pCopropriedade"))
+                soma = sum(
+                    (Decimal(e.text) for e in inf_dps.iterfind(f".//{N}gAjusteBCLocImoveis/{N}vAjusteBCLocImoveis")),
+                    Decimal(0),
+                )
+                ajuste_loc = (soma * p_cop / 100).quantize(DOIS, ROUND_HALF_EVEN) if soma else None
+                pis_cofins = sum(Decimal(t(f"valores/trib/tribFed/piscofins/{c}") or 0) for c in ("vPis", "vCofins"))
+                v_bc_ibs = v_serv - desc_incond - (ajuste_loc or 0) - v_iss - pis_cofins
+            else:
+                v_bc_ibs = v_serv - v_iss
+            self._ibscbs(sub(inf, "IBSCBS"), sub, c_loc, nome_mun, v_bc_ibs, v_liq, ajuste_loc)
         inf.append(etree.fromstring(etree.tostring(dps)))
 
         assinada = assinar(nfse, self.cert_sefin, f"NFS{chave}")
@@ -413,7 +440,9 @@ class SefinSimulada:
         return nota
 
     @staticmethod
-    def _ibscbs(g, sub, c_loc: str, nome_mun: str, v_bc: Decimal, v_liq: Decimal) -> None:
+    def _ibscbs(
+        g, sub, c_loc: str, nome_mun: str, v_bc: Decimal, v_liq: Decimal, ajuste_loc: Decimal | None = None
+    ) -> None:
         v_uf = (v_bc * ALIQ_IBS_UF / 100).quantize(DOIS, ROUND_HALF_UP)
         v_mun = (v_bc * ALIQ_IBS_MUN / 100).quantize(DOIS, ROUND_HALF_UP)
         v_cbs = (v_bc * ALIQ_CBS / 100).quantize(DOIS, ROUND_HALF_UP)
@@ -421,6 +450,8 @@ class SefinSimulada:
         sub(g, "xLocalidadeIncid", nome_mun)
         val = sub(g, "valores")
         sub(val, "vBC", _q(v_bc))
+        if ajuste_loc is not None:
+            sub(val, "vCalcAjusteBCLocImoveis", _q(ajuste_loc))
         for grupo, aliq, tags in [
             ("uf", ALIQ_IBS_UF, ("pIBSUF", "pAliqEfetUF")),
             ("mun", ALIQ_IBS_MUN, ("pIBSMun", "pAliqEfetMun")),
@@ -607,12 +638,18 @@ class SefinSimulada:
             },
         )
 
+    def _fora_do_cadastro(self, c_mun: str, c_trib: str, servico: str) -> bool:
+        desdobramento = self.so_desdobramento.get((c_mun, c_trib))
+        return (c_mun, c_trib) in self.servicos_nao_administrados or (
+            desdobramento is not None and servico[-3:] != desdobramento
+        )
+
     def _parametrizacao(self, c_mun: str, servico: str, competencia: str) -> httpx.Response:
         """Alíquota do serviço no município, como o ADN real: serviço ``17.19.01.000``, data ``AAAA-MM-DD``."""
         c_trib = self._servico9(servico)
         if c_trib is None or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", competencia):
             return self._mal_formada("aliquotas")
-        if (c_mun, c_trib) in self.servicos_nao_administrados:
+        if self._fora_do_cadastro(c_mun, c_trib, servico):
             return httpx.Response(
                 404, json={"mensagem": "Nenhuma alíquota encontrada para o serviço.", "aliquotas": None}
             )
@@ -623,7 +660,7 @@ class SefinSimulada:
         c_trib = self._servico9(servico)
         if c_trib is None:
             return self._mal_formada("aliquotas")
-        if (c_mun, c_trib) in self.servicos_nao_administrados:
+        if self._fora_do_cadastro(c_mun, c_trib, servico):
             return httpx.Response(404, json={"aliquotas": None, "mensagem": "Alíquotas não encontradas."})
         hist = self.historico_aliquotas.get((c_mun, c_trib)) or [(float(ALIQ_ISS), "2025-01-01", None)]
         lista = [
