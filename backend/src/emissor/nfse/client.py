@@ -136,9 +136,16 @@ class SefinClient:
         return self._resposta_nfse(dados, "emitir")
 
     def consultar_dps(self, id_dps: str) -> str | None:
-        """``GET /dps/{id}`` — retorna a chave de acesso se a DPS já gerou NFS-e."""
+        """``GET /dps/{id}`` — retorna a chave de acesso se a DPS já gerou NFS-e.
+
+        Desde 28/11/2026 a Produção Restrita recusa o Id com o literal "DPS" (400 E2400: "o ID da DPS deve conter 42
+        números") e aceita só os 42 dígitos; a produção aceita o Id completo. Com o E2400, repete sem o "DPS".
+        """
         url = f"{self.ambiente.sefin_url}/dps/{id_dps}"
         resp = self._request("GET", url, "consultar_dps")
+        if resp.status_code == 400 and id_dps.startswith("DPS") and "E2400" in resp.text:
+            url = f"{self.ambiente.sefin_url}/dps/{id_dps[3:]}"
+            resp = self._request("GET", url, "consultar_dps")
         if resp.status_code == 404:
             return None
         dados = self._json(resp, "consultar_dps")
@@ -261,6 +268,8 @@ class SefinClient:
         except httpx.ConnectError as exc:
             self._log_falha(op, metodo, url, inicio, exc)
             texto = str(exc)
+            if _alerta_de_certificado(exc):
+                raise self._recusa_tls(url, exc) from exc
             if "certificate" in texto.lower() or "handshake" in texto.lower() or "ssl" in texto.lower():
                 raise SefinError(
                     TipoErro.AUTENTICACAO,
@@ -274,6 +283,8 @@ class SefinClient:
             ) from exc
         except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.RemoteProtocolError, httpx.ReadError) as exc:
             self._log_falha(op, metodo, url, inicio, exc)
+            if isinstance(exc, httpx.ReadError) and _alerta_de_certificado(exc):
+                raise self._recusa_tls(url, exc) from exc
             tipo = TipoErro.AMBIGUO if ambigua_em_timeout else TipoErro.INDISPONIVEL
             raise SefinError(
                 tipo,
@@ -299,6 +310,28 @@ class SefinClient:
             },
         )
         return resp
+
+    def _recusa_tls(self, url: str, exc: Exception) -> SefinError:
+        """O servidor recusou o certificado do cliente no aperto de mão TLS (``AUTENTICACAO``: o pedido não foi
+        processado, então nem a emissão fica em dúvida)."""
+        adn = httpx.URL(url).host.startswith("adn.")
+        quem = "O Ambiente Nacional (ADN)" if adn else "A Sefin Nacional"
+        onde = " da Produção Restrita" if self.ambiente is Ambiente.HOMOLOGACAO else ""
+        dica = (
+            "Confira em Configurações → Certificado digital se o certificado está dentro da validade e é o A1 da "
+            "empresa (ou do procurador)."
+        )
+        if adn and self.ambiente is Ambiente.HOMOLOGACAO:
+            dica += (
+                " Se as notas de homologação estão saindo e só as consultas falham (conferência com a prefeitura, "
+                "situação das notas), é o ambiente de testes do governo que não reconhece a autoridade certificadora "
+                "deste certificado: a emissão não é afetada e, em produção, as consultas funcionam."
+            )
+        return SefinError(
+            TipoErro.AUTENTICACAO,
+            f"{quem}{onde} recusou o certificado digital na conexão",
+            [MensagemSefin(None, f"{type(exc).__name__}: {exc}", dica=dica)],
+        )
 
     def _log_falha(self, op: str, metodo: str, url: str, inicio: float, exc: Exception) -> None:
         ms = round((time.perf_counter() - inicio) * 1000)
@@ -422,6 +455,25 @@ class SefinClient:
             (pasta / nome).write_bytes(conteudo)
         except OSError:
             log.exception("não foi possível gravar arquivo de log da Sefin")
+
+
+# Alertas TLS com que o servidor recusa o certificado do cliente. No TLS 1.3 a recusa chega só na primeira leitura
+# (``ReadError``, depois de o pedido ter saído), e não na conexão; mas é um alerta do aperto de mão: o servidor não
+# aceitou a conexão e não processou o pedido. Visto em 30/11/2026: o ADN da Produção Restrita recusou um e-CNPJ da
+# AC CONSULTI RFB com SSLV3_ALERT_HANDSHAKE_FAILURE, enquanto a Sefin da Produção Restrita e o ADN de produção o
+# aceitavam; a tela dizia que "a conexão caiu".
+_ALERTAS_CERTIFICADO = (
+    "ALERT_HANDSHAKE_FAILURE",
+    "ALERT_BAD_CERTIFICATE",
+    "ALERT_UNKNOWN_CA",
+    "ALERT_CERTIFICATE_",  # UNKNOWN, EXPIRED, REVOKED, UNSUPPORTED, REQUIRED (TLSV13_...)
+    "ALERT_ACCESS_DENIED",
+)
+
+
+def _alerta_de_certificado(exc: Exception) -> bool:
+    texto = str(exc).upper()
+    return any(a in texto for a in _ALERTAS_CERTIFICADO)
 
 
 def _decodificar_xml(valor: Any) -> bytes | None:

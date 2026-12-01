@@ -36,7 +36,7 @@ from emissor.nfse import codes, dps_builder
 from emissor.nfse import locacao as loc_imovel
 from emissor.nfse.certificate import Certificado
 from emissor.nfse.client import SefinClient
-from emissor.nfse.constants import LEIAUTE_NT009, Ambiente, leiaute
+from emissor.nfse.constants import Ambiente, eh_nt009, leiaute, pacotes_alternativos, usar_pacote
 from emissor.nfse.documentos import documento_valido, formatar_documento
 from emissor.nfse.dps_builder import DpsBuildError
 from emissor.nfse.emissao import (
@@ -46,6 +46,7 @@ from emissor.nfse.emissao import (
     buscar_nfse_da_dps,
     enviar_dps,
     preparar_dps,
+    recusa_do_pacote,
 )
 from emissor.nfse.errors import MensagemSefin, SefinError, TipoErro
 from emissor.nfse.models import (
@@ -138,13 +139,27 @@ def validar_linhas(
         exterior = nota.tomador()
         doc = "" if exterior else normalizar_documento(ln.documento) or ""
         cli = obter_cliente(s, doc) if doc else None
-        if exterior is not None:
+        # Sem tomador: escolhido na nota avulsa/API, ou linha da tabela sem CNPJ/CPF e sem nome (com aviso).
+        sem_tomador = nota.sem_tomador or (
+            ln.id is not None and not exterior and not doc and not (ln.nome or "").strip()
+        )
+        if sem_tomador:
+            if exterior is not None or doc:
+                v.erros.append("Nota marcada como sem tomador, mas com tomador informado: escolha um dos dois.")
+            if cfg_ef is not None:
+                v.erros.extend(erros_sem_tomador(cfg_ef))
+            if not nota.sem_tomador:
+                v.avisos.append("Sem CNPJ/CPF e sem nome: a nota sai sem tomador.")
+        elif exterior is not None:
             v.erros.extend(_erros_tomador_exterior(exterior))
         elif not doc:
-            v.erros.append("CNPJ/CPF não informado.")
+            v.erros.append(
+                "CNPJ/CPF não informado."
+                + (" Para emitir sem tomador, apague também o nome." if ln.id is not None else "")
+            )
         elif len(doc) not in (11, 14) or not documento_valido(doc):
             v.erros.append(f"CNPJ/CPF inválido: {ln.documento!r} (dígitos verificadores não conferem).")
-        if not exterior and not (ln.nome or "").strip() and not (cli and cli.nome):
+        if not sem_tomador and not exterior and not (ln.nome or "").strip() and not (cli and cli.nome):
             v.erros.append("Nome da empresa não informado.")
         if cfg_ef is not None and exige_comext(cfg_ef, exterior is not None):
             if ln.aba_id is not None:
@@ -284,7 +299,7 @@ def _erros_obra_evento(cfg: ConfigFiscal, nota: DadosNota, *, na_tabela: bool) -
 def _erros_locacao(cfg: ConfigFiscal, nota: DadosNota, valor: Decimal | None, ambiente: Ambiente) -> list[str]:
     """Locação de imóvel (99.03): leiaute, tributação e os dados do imóvel de cada nota (coluna ou nota avulsa)."""
     dh = agora_emissao()
-    erro = dps_builder.erro_locacao(cfg, leiaute(ambiente, dh) == LEIAUTE_NT009)
+    erro = dps_builder.erro_locacao(cfg, eh_nt009(leiaute(ambiente, dh)))
     if erro:
         return [erro]
     if not codes.eh_locacao(cfg.c_trib_nac):
@@ -299,6 +314,25 @@ def _erros_locacao(cfg: ConfigFiscal, nota: DadosNota, valor: Decimal | None, am
             v_desc_incond=nota.v_desc_incond,
             v_desc_cond=nota.v_desc_cond,
         )[1]
+    return erros
+
+
+def erros_sem_tomador(cfg: ConfigFiscal) -> list[str]:
+    """O que impede a nota sem tomador (``infDPS/toma`` é opcional no leiaute, mas algumas regras exigem)."""
+    erros = []
+    if cfg.tp_ret_issqn == "2":
+        erros.append("Com ISS retido pelo tomador a nota precisa do CNPJ/CPF dele (E0204).")
+    if cfg.c_trib_nac[:4] in codes.SUBITENS_DOMICILIO_TOMADOR:
+        erros.append(
+            f"No serviço {cfg.c_trib_nac} o ISS é devido no domicílio do tomador: a nota precisa do tomador com "
+            "endereço (E0234)."
+        )
+    if cfg.ibscbs and cfg.ibscbs_c_ind_op in codes.C_IND_OP_EXIGE_TOMADOR:
+        erros.append(
+            f"Com o IBS/CBS e o indicador da operação {cfg.ibscbs_c_ind_op} (local no domicílio do tomador), a nota "
+            "precisa do tomador com endereço (E0234/E0243). Escolha um indicador pelo local da prestação ou do "
+            "prestador, ou informe o tomador."
+        )
     return erros
 
 
@@ -399,6 +433,29 @@ def _exigir_aliquotas(itens: list[dict]) -> None:
         )
 
 
+def problema_de_acesso(acesso: str | None, cnpj_certificado: str | None, cnpj_empresa: str | None) -> str | None:
+    """O certificado combina com a forma de acesso da empresa (certificado dela ou por procuração)?"""
+    if not cnpj_empresa:
+        return None
+    empresa = normalizar_documento(cnpj_empresa)
+    if acesso == "procuracao":
+        if cnpj_certificado and empresa == cnpj_certificado:
+            return (
+                "A empresa está marcada como “por procuração”, mas o certificado é dela mesma. Troque para "
+                "“certificado da própria empresa” em Configurações → Certificado digital."
+            )
+        return None
+    if not cnpj_certificado or cnpj_certificado == empresa:
+        return None  # e-CPF só emite por procuração: o acesso é acertado ao guardar o certificado
+    dono = f"do CNPJ {formatar_documento(cnpj_certificado)}"
+    saida = (
+        "Se ele é de um procurador da empresa, marque “sou procurador” em Configurações → Certificado digital."
+        if empresas.procuracao_permitida()
+        else "Envie o certificado A1 da própria empresa (e-CNPJ)."
+    )
+    return f"O certificado é {dono}, mas o prestador configurado é {formatar_documento(empresa)}. {saida}"
+
+
 def verificar_prontidao(s: Session) -> list[str]:
     """Problemas de configuração que impedem qualquer emissão."""
     problemas = []
@@ -412,18 +469,9 @@ def verificar_prontidao(s: Session) -> list[str]:
     else:
         if info.vencido:
             problemas.append(f"Certificado vencido em {info.valido_ate:%d/%m/%Y}.")
-        if cfg.acesso == "procuracao":
-            if fiscal and info.cnpj and normalizar_documento(fiscal.cnpj) == info.cnpj:
-                problemas.append(
-                    "A empresa está marcada como “por procuração”, mas o certificado é dela mesma. "
-                    "Troque para “certificado da empresa” em Configurações → Empresas."
-                )
-        elif fiscal and info.cnpj and normalizar_documento(fiscal.cnpj) != info.cnpj:
-            problemas.append(
-                f"O certificado é do CNPJ {formatar_documento(info.cnpj)}, mas o prestador configurado é "
-                f"{formatar_documento(fiscal.cnpj)}. Para emitir com o certificado de outro CNPJ/CPF, use "
-                "“por procuração” em Configurações → Empresas."
-            )
+        problema = problema_de_acesso(cfg.acesso, info.cnpj, fiscal.cnpj if fiscal else None)
+        if problema:
+            problemas.append(problema)
     return problemas
 
 
@@ -473,6 +521,8 @@ class NotaAvulsa:
 def linha_avulsa(n: NotaAvulsa) -> LinhaTabela:
     """Linha transitória (fora do banco) para reaproveitar a validação da tabela (tomador no exterior: o NIF)."""
     ext = n.nota.tomador()
+    if n.nota.sem_tomador and not ext:
+        return LinhaTabela(id=None, aba_id=None, nome="", documento="", valor=n.valor, descricao=n.descricao)
     return LinhaTabela(
         id=None,
         aba_id=None,
@@ -728,14 +778,67 @@ class EmissionWorker:
                     preparado = self._preparar(e, cert, fiscal, amb)
                     if preparado is None:
                         return
-                    id_dps, xml = preparado
-                    resultado = enviar_dps(client, id_dps, xml, **kw)
+                    id_dps, xml, inp = preparado
+                    try:
+                        resultado = enviar_dps(client, id_dps, xml, **kw)
+                    except SefinError as err:
+                        resultado = self._outro_pacote(e, err, inp, cert, amb, client, id_dps, xml, kw)
             except SefinError as err:
                 self._falha(e, err)
                 return
             self._sucesso(e, resultado)
 
-    def _preparar(self, e: Emissao, cert: Certificado, fiscal, amb: Ambiente) -> tuple[str, bytes] | None:
+    def _outro_pacote(
+        self,
+        e: Emissao,
+        err: SefinError,
+        inp: DpsInput,
+        cert: Certificado,
+        amb: Ambiente,
+        client: SefinClient,
+        id_dps: str,
+        xml: bytes,
+        kw: dict,
+    ) -> ResultadoEmissao:
+        """A Sefin recusou a DPS por falha de esquema (E1235): está em outro pacote que o enviado (a Produção Restrita
+        trocou o indDest de lugar sem aviso em 26 e 27/11/2026; a produção passa à NT 009 em 01/12/2026). Monta de novo
+        a mesma DPS (mesmo Id, número e dhEmi) em cada um dos outros pacotes e reenvia; o primeiro que a Sefin não
+        recusa por esquema passa a valer para o ambiente. A DPS de cada tentativa é gravada no lugar da anterior antes
+        do envio (a retomada consulta /dps pelo mesmo Id). Nada foi registrado nas recusas, então não há duplicidade."""
+        if not recusa_do_pacote(err):
+            raise err
+        enviado = leiaute(amb, inp.dh_emi)
+        for novo in pacotes_alternativos(amb, enviado):
+            usar_pacote(amb, novo)
+            try:
+                _, outro = preparar_dps(inp, cert)
+            except (DpsBuildError, SefinError) as exc:
+                log.warning("a DPS não pôde ser montada no pacote %s: %s", novo, exc)
+                continue
+            log.warning(
+                "a Sefin recusou a DPS no pacote %s (E1235); reenviando no pacote %s",
+                enviado,
+                novo,
+                extra={"id_dps": e.id_dps, "erro": err.as_dict()},
+            )
+            self._gravar_dps(e, outro)
+            try:
+                return enviar_dps(client, id_dps, outro, **kw)
+            except SefinError as err2:
+                if recusa_do_pacote(err2):
+                    continue
+                raise  # o esquema passou: este é o pacote da Sefin, e o erro (outra recusa, comunicação) vale
+        usar_pacote(amb, enviado)  # nenhum outro pacote passou: volta ao de antes e a recusa original vale
+        self._gravar_dps(e, xml)
+        raise err
+
+    def _gravar_dps(self, e: Emissao, xml: bytes) -> None:
+        with sessao() as s:
+            reg = s.get(Emissao, e.id)
+            if reg and reg.dps_path:
+                arquivos.absoluto(reg.dps_path).write_bytes(xml)
+
+    def _preparar(self, e: Emissao, cert: Certificado, fiscal, amb: Ambiente) -> tuple[str, bytes, DpsInput] | None:
         with sessao() as s:
             cfg = obter_config(s)
             n = cfg.proximo_ndps(amb)  # numeração do ambiente para onde a DPS vai, não o atual
@@ -749,7 +852,9 @@ class EmissionWorker:
             n_dps=n,
             dh_emi=dh,
             config=aplicar_tributacao(fiscal, e.tributacao()),
-            tomador=nota.tomador() or para_tomador(cli, e.tomador_documento, e.tomador_nome),
+            # Sem documento (e sem tomador no exterior) = nota sem tomador; a validação só deixa chegar aqui assim.
+            tomador=nota.tomador()
+            or (para_tomador(cli, e.tomador_documento, e.tomador_nome) if e.tomador_documento else None),
             valor=Decimal(e.valor),
             descricao=variaveis.substituir(e.descricao, dh.date()),
             nota=nota,
@@ -784,7 +889,7 @@ class EmissionWorker:
             s.add_all([cfg, reg])
             s.commit()
         log.info("DPS preparada", extra={"id_dps": id_dps, "n_dps": n, "serie": serie})
-        return id_dps, xml
+        return id_dps, xml, inp
 
     def _retomar(self, e: Emissao, client: SefinClient, **kw) -> ResultadoEmissao:
         xml = arquivos.absoluto(e.dps_path).read_bytes()
@@ -861,7 +966,7 @@ def finalizar_autorizada(emissao_id: int, r: ResultadoEmissao) -> Emissao:
         e = s.get(Emissao, emissao_id)
         data = e.dh_emissao or agora()
         prestador = doc.emitente_nome or "PRESTADOR"
-        base = arquivos.nome_base(data, doc.numero, prestador, e.tomador_nome, e.valor)
+        base = arquivos.nome_base(data, doc.numero, prestador, e.tomador_nome or "sem tomador", e.valor)
         xml_path = arquivos.caminho_xml(
             e.ambiente, data, base, e.empresa_id, doc.dps("prest/CNPJ") or doc.t("emit/CNPJ")
         )

@@ -39,6 +39,28 @@ recorrentes (escritórios de contabilidade, consultorias, prestadores com cartei
   e a de produção continua no anterior (`nfse/xsd/v1_01/`) até 30/11/2026. A Produção passa **sozinha** à NT 009 em
   01/12/2026 00:00 (comunicado do CGNFS-e de 20/10/2026): `leiaute(ambiente, quando)` em `nfse/constants.py` decide pelo
   `dhEmi` da DPS (`INICIO_NT009_PRODUCAO`). Antes de 01/12, conferir o pacote de produção contra `v1_01_nt009`.
+- **Pacote de 24/11/2026 na Produção Restrita (2026-11-26):** desde 25/11/2026 a Produção Restrita usa
+  `esquemas-xsd-producao-restrita-20261124` (XSD em `nfse/xsd/v1_01_nt009_20261124/`): `indDest` (obrigatório em toda
+  DPS) e `dest` passam de `IBSCBS` para `infDPS`, logo depois de `toma`; no `comExt`, `vServMoeda` vira `vFatura` e
+  `nDI`/`nRE` viram `nDUIMP` (15)/`nDUE` (14). A DPS de homologação com `dhEmi` desde 25/11 sai nesse pacote
+  (`INICIO_20261124_HOMOLOGACAO`); a produção continua indo para `v1_01_nt009` (20/10) em 01/12. **Se a Sefin publicar
+  o pacote de produção igual ao de 24/11, trocar `LEIAUTE_NT009_PRODUCAO` em `nfse/constants.py`.**
+- **Pacote de 24/11 recusado (2026-11-26):** a Produção Restrita recusou a DPS da 0.20.2 com E1235 ("infDPS has invalid
+  child element indDest", esperado `interm, serv`) de manhã e, à tarde (15:45, e de novo em 27/11), passou a **exigir** o
+  `indDest` (E1235 "invalid child element serv", esperado `indDest`), recusando a 0.20.3/0.21.x. **A Sefin troca de
+  pacote sem aviso**: desde 2026-11-27 a homologação parte do pacote de 24/11 (`LEIAUTE_NT009_HOMOLOGACAO`) e o worker
+  (`_outro_pacote` em `services/emissao.py`), num E1235 que fala do `indDest` (`recusa_do_pacote`), troca o pacote do
+  ambiente (`trocar_pacote_nt009`, vale até reiniciar), monta a mesma DPS (mesmo Id, número e `dhEmi`) e reenvia uma
+  vez. Vale também para a produção a partir de 01/12. A validação de NFS-e/DPS guardadas tira o pacote do próprio
+  documento (`indDest` em `infDPS`). Testes: `test_sefin_troca_o_pacote_da_nt009` (`sim.pacote_nt009`) e as fixtures
+  `pacote_20261020`/`pacote_20261124`.
+- **Produção sem cronograma formal na virada (2026-11-30):** na véspera de 01/12 o gov.br ainda não listava a NT 009 na
+  coluna Produção ("Atualizações e Implantações") e o comunicado de 29/10 só diz que os releases 1 a 3 "deverão estar em
+  produção em 01/12/2026". O reenvio no outro pacote passou a valer para **qualquer E1235** e, na produção, também para o
+  leiaute anterior (`pacotes_alternativos`/`usar_pacote` em `nfse/constants.py`): a mesma DPS é montada e reenviada em
+  cada pacote até a Sefin não recusar por esquema, e o pacote aceito vale até reiniciar. A validação de DPS/NFS-e
+  guardadas tira o leiaute do documento (`finNFSe` em `infDPS` = NT 009). Testes:
+  `test_producao_segue_o_pacote_que_a_sefin_aceita` (`sim.pacote_producao`) e `test_recusa_de_esquema_em_todos_os_pacotes`.
 - Se a Sefin rejeitar a assinatura da DPS, trocar `C14N` em `backend/src/emissor/nfse/signer.py` para C14N 1.0
   inclusiva e registrar aqui.
 - Ambientes: o sistema alterna entre **Produção Restrita (homologação)** e **Produção** nas configurações.
@@ -202,6 +224,16 @@ Lote: `em_andamento | concluido | interrompido | cancelado`.
   e valor da NFS-e achada em `/dps/{id}` com os da DPS enviada; se diferem, `NumeracaoEmUso`: a emissão fica `rejeitada`
   (E0014 com número/data/tomador da nota existente e a dica de trocar a série ou a próxima DPS) e o lote é interrompido.
   Até a 0.6.1 a nota alheia era adotada como emitida (visto numa instalação antiga em 27/10/2026).
+- **Consulta `/dps` sem o literal "DPS" na Produção Restrita** (2026-11-28): desde 28/11/2026 ela responde 400 E2400
+  ("o ID da DPS deve conter 42 números") ao Id completo e aceita só os 42 dígitos; a produção aceita o Id completo.
+  `SefinClient.consultar_dps` repete sem o "DPS" quando recebe o E2400 (antes, a nota emitida com a resposta perdida ficava
+  `rejeitada`). Sefin simulada: `dps_sem_prefixo`.
+- **Certificado recusado no TLS 1.3** (2026-11-30): a recusa do certificado do cliente chega na primeira leitura
+  (`ReadError` com `..._ALERT_HANDSHAKE_FAILURE`/`BAD_CERTIFICATE`/`UNKNOWN_CA`/`CERTIFICATE_*`), não na conexão.
+  `_alerta_de_certificado` em `nfse/client.py` trata como `AUTENTICACAO` (o pedido não foi processado, então a emissão
+  não fica em dúvida) com a mensagem de quem recusou (Sefin ou ADN, e o ambiente). Antes virava "a conexão caiu". Visto
+  com um e-CNPJ da AC CONSULTI RFB: o ADN da Produção Restrita recusa (conferência da prefeitura e sincronização
+  falham na homologação), a Sefin da Produção Restrita e o ADN de produção aceitam.
 - `POST /api/emissoes/{id}/verificar`: resolve emissões com erro de comunicação consultando a Sefin.
 - Validação prévia (`POST /api/tabela/validar`): erros bloqueiam; avisos (sem endereço, CNPJ não ATIVO,
   mesma nota já autorizada no mês para o mesmo cliente e valor) só alertam.
@@ -295,9 +327,19 @@ Lote: `em_andamento | concluido | interrompido | cancelado`.
   envia esse estado no `PUT /api/tabela` como qualquer edição. Nome vindo da Receita (`rotulo` null) não entra no
   histórico. Linha excluída que volta: o servidor recria com o **mesmo id** se ninguém o usa e religa
   `ultima_emissao_id` só se a emissão tem `linha_id` igual. Importar planilha também pode ser desfeito.
+- **Contas e largura das colunas** (2026-12-01, pedido do Iuri): célula de valor (e as de valor do imóvel) aceita
+  `=300+23+52` como no Excel: `avaliarConta` em `format.ts` (analisador próprio, nunca `eval`; + - * / e parênteses,
+  vírgula decimal, "1.000" = mil, `x`/`×` multiplicam) e guarda só o resultado; conta inválida fica como texto em
+  vermelho. `parseValor` entende o "=", então a nota avulsa também aceita. As colunas passaram a ter largura ajustável
+  (`onColumnResize`), com a alça ↔ desenhada na borda direita de cada título (`desenharTitulo`, acende com o mouse);
+  larguras por usuário em `preferencias.larguras_colunas_tabela` (70–900 px; "Voltar as colunas ao original" limpa).
 - Tabela salva sozinha (debounce 500 ms, fila sequencial de PUTs); CNPJs novos são consultados automaticamente
   (uma vez por sessão) e preenchem o nome só se estiver vazio — **o nome da tabela prevalece** sobre o da Receita.
 - `index.html` servido com `Cache-Control: no-cache` (atualizações chegam aos navegadores; `/assets` tem hash).
+  Aba aberta antes de uma atualização pede o arquivo antigo da tela de emissão (carregada à parte), que sumiu
+  ("Failed to fetch dynamically imported module", Antares 26/11/2026): `versaoNova.tsx` recarrega a página uma vez
+  (no máximo 1 por minuto, `sessionStorage`), também no `vite:preloadError`; se não der, `LimiteFalhaDeModulo` mostra
+  um aviso com "Recarregar a página" em vez da página em branco.
 - **Guias do Chrome (Modern Web Guidance, 2026-11-15):** em tela nova ou alterada, ler os guias do tema em
   `github.com/GoogleChrome/modern-web-guidance-src` (`guides/`; clonar numa pasta temporária, nada vai para o repo).
   Aplicado: `Dialogo`/`Gaveta` são `<dialog>` nativos com `showModal()` (camada superior, página inerte, Esc e voltar
@@ -452,6 +494,14 @@ PIS/COFINS, pTotTribSN, IBS/CBS). Prestador, regime e tpEmit vêm sempre das con
   O campo CNPJ/CPF aceita também o nome (`pareceNome`: letra com espaço, acento ou sem número; CNPJ alfanumérico sempre
   tem número) e sugere clientes pelo nome ou por trecho do número; nome digitado ali sem escolher passa para o campo do
   nome. Tomador sem cadastro com nome (CPF, ou CNPJ que a Receita não achou) é cadastrado ao conferir a nota.
+  **Sem tomador** (2026-11-30, issue #105): `infDPS/toma` é opcional nos três XSD (v1_01, v1_01_nt009 e 20261124) e o
+  Anexo I de produção (2026-02-09) e o da Produção Restrita (2026-11-24) só o exigem com ISS retido pelo tomador
+  (E0204), serviço com ISS no domicílio do tomador (E0234, `codes.SUBITENS_DOMICILIO_TOMADOR`) ou cIndOp no domicílio do
+  tomador (E0234 em produção, E0243 na Restrita com IBS/CBS: `codes.C_IND_OP_EXIGE_TOMADOR`); `erros_sem_tomador`
+  recusa esses casos. Nota avulsa: "Onde está o tomador? Brasil / Exterior / Não informado" (como no Emissor Nacional),
+  `sem_tomador` em `AvulsaEntrada`/`DadosNota` (também na API). Tabela: linha sem CNPJ/CPF **e** sem nome sai sem
+  tomador com aviso que pede ciência; só o nome continua erro. Emissão guarda documento e nome vazios (a tela mostra
+  "Sem tomador", `nomeTomador` em `format.ts`); o worker manda a DPS sem `toma`.
   Tributação: padrão, predefinida (`tributacao_id`) ou só desta nota (`tributacao`, validada como completa). Operador
   pode usar as três (auditado em `nota_avulsa`).
 - **Migração mínima** (`db._acrescentar_colunas`): colunas novas de tabelas existentes entram com `ALTER TABLE ADD
@@ -685,6 +735,15 @@ até o Iuri pedir (`empresas.limite()`: `EMISSOR_LIMITE_EMPRESAS`, senão 1 com 
   `data/backups/emissor-antes-varias-empresas-*.db`, `empresa_id = 1` em tudo, `cliente` recriada com a PK nova, índice
   único de `tributacao.nome` removido, operadores ganham acesso à empresa 1. Testada a partir de um banco antigo
   (`test_migracao_do_banco_de_uma_empresa`).
+- **Procurador desde a configuração inicial** (2026-11-27, pedido do Iuri): no passo do certificado, "De quem é este
+  certificado?" (`components/Procuracao.tsx`): da própria empresa ou de um procurador, com o CNPJ da empresa digitado ali
+  (e-CPF já vem marcado como procurador). `POST /api/onboarding/concluir` e `PUT /api/config` aceitam `acesso`
+  (`_validar_acesso`: procuração com o certificado da própria empresa ou "certificado da empresa" com outro CNPJ/e-CPF
+  são recusados). Configurações → Certificado digital mostra a forma de acesso, "Sou procurador desta empresa" quando o
+  certificado é de outro CNPJ e "Conferir procuração". Guardar um e-CPF marca a empresa como procuração. Liberado por
+  `empresas.procuracao_permitida()`: `EMISSOR_PROCURACAO` (1/0); sem ela, liberado na instalação própria e **desligado
+  na hospedagem** até o Iuri pedir (o painel define `EMISSOR_PROCURACAO=1`). Funciona com uma empresa só (não depende de
+  "várias empresas").
 - XML das empresas além da 1 em `data/xml/<ambiente>/<CNPJ>/AAAA/MM` (filiais com o mesmo nome e número de nota
   sobrescreveriam).
 - Tela: crachá da empresa no topo (`components/Empresas.tsx`, borda hachurada = homologação, preta = produção; some com
@@ -714,6 +773,12 @@ Plano: https://claude.ai/artifact/XUXxFhdRMq8K9LGgRzVejU. Camada fina e versiona
   é ignorado. `Acesso` ganhou `token_id`, `escopos` e `ambiente_token`; o e-mail na auditoria é `token:<nome>`.
   Limites em memória: 60 req/min por token (429 com `Retry-After`) e 1.000 notas/dia (`EMISSOR_API_LIMITE_MINUTO`,
   `EMISSOR_API_LIMITE_NOTAS_DIA`). Suspensão da hospedagem vale igual (`exigir_login`).
+- **Documentação** (`api/docs_v1.py`, 2026-11-26, pedido do Iuri): texto de abertura (primeiros passos com curl,
+  permissões, situações, erros, assinatura do webhook em Python), descrição de cada campo (inclusive `AvulsaEntrada`),
+  pedidos de exemplo escolhíveis e respostas de exemplo por código (modelos só de documentação em `responses=`) e a
+  seção `webhooks` do OpenAPI (um item por evento). Só dados fictícios. O FastAPI tira as chaves `None` dos exemplos:
+  `ajustar` as põe de volta e troca o 422 padrão (`detail`) pelo nosso (`mensagem`). O teste ponta a ponta confere que
+  as chaves dos exemplos são as das respostas reais: mudou uma resposta, mude o exemplo.
 - **Ambiente:** emitir e cancelar com token de outro ambiente que o da empresa → 409; consultas só veem notas do
   ambiente do token.
 - **Notas:** `POST /notas` (mesmos campos da nota avulsa + `referencia_externa`, ou o cabeçalho `Idempotency-Key`) →
@@ -963,6 +1028,15 @@ Requisito da hospedagem paga, sem serviço pago (nada de SMS nem e-mail): tudo e
   atualizações) e link nas telas de entrada e na configuração inicial, abrindo `wa.me` com uma mensagem que diz o
   endereço da instância, a empresa e o usuário. Sem a variável (instalação própria) nada aparece. O painel da
   hospedagem define a variável.
+- **Avisos e conversa com o suporte** (2026-11-26, `suporte.py`, `components/AvisosConversa.tsx`, pedido do Iuri): com
+  `EMISSOR_SUPORTE_URL` (https) e `EMISSOR_EMAIL_TOKEN`, definidos pelo painel da hospedagem (`suporte` em
+  `/api/auth/sessao`), o topo ganha um sino de avisos (popover como o das atualizações; aviso urgente não lido vira
+  faixa abaixo da do ambiente) e um ícone de conversa (gaveta, número de respostas não lidas). Os dados ficam **no
+  painel**, não aqui: `GET /api/suporte/passe` (com login) devolve um passe de 30 min (`base64url(JSON {u,n,e,p,x})` +
+  HMAC-SHA256 com o token) e o navegador chama o painel direto (CORS só do endereço da instância), então mensagem do
+  suporte não acorda a máquina. Busca a cada 2 min com a aba à vista e a cada 8 s com a conversa aberta. Uma conversa
+  por usuário; o administrador da instalação vê e responde as de todos. Mensagens do Claude levam o selo "assistente
+  IA". Texto puro, só links https clicáveis. Sem a variável (instalação própria) nada aparece.
 - Hospedagem: com `EMISSOR_URL_ASSINATURA`, o administrador vê o link "Assinatura" no topo e a seção "Assinatura" em
   Minha conta (portal do Stripe: cartão, faturas, cancelamento); sem a variável (instalação própria) nada aparece.
 
@@ -1098,5 +1172,10 @@ Requisito da hospedagem paga, sem serviço pago (nada de SMS nem e-mail): tudo e
 | 2026-11-17 | "Arredondar os centavos sempre para cima" por imposto (`arredondar_cima`: IRRF, CSLL, CP, contribuições digitadas e a parte retida de PIS/COFINS somada no `vRetCSLL`), desligado por padrão; `vPis`/`vCofins` continuam meio para cima | Pedido do Iuri; a Sefin exige `vPis`/`vCofins` = base x alíquota (E0694/E0696), os retidos só precisam ficar abaixo do valor |
 | 2026-11-17 | Preferências por usuário no servidor (`usuario.preferencias_json`): aviso do 2FA dispensado e ordem das colunas da tabela (arrastar); tributação da aba trocada pela barra da tabela; cópia de nota emitida e histórico discreto (ícone) na nota avulsa, sem copiar obra/evento; excluir da lista de emissões as notas não emitidas (recusada, não enviada ou erro sem Id da DPS; a com erro depois do envio pede "Verificar na Sefin" antes), mantendo o XML da DPS e os logs; nome da tributação padrão em `configuracao.tributacao_padrao_nome` (vazio = "Tributação padrão"; sem repetir o nome de outra) e "Copiar" em cada tributação (abre uma nova com os mesmos campos) | Pedido do Iuri (melhorias da emissão) |
 | 2026-11-25 | Locação de imóveis (99.03) pelo grupo `imovel` da NT 009, na planilha (colunas do imóvel na aba com tributação de locação) e na nota avulsa; valor da nota = parte do locador, parcelas fora da base digitadas pelo valor total; uma unidade por nota; planilha das notas com base, IBS e CBS | Pedido do Iuri: notas de aluguel obrigatórias em 01/01/2027 (eram 01/12/2026) e um cliente que emite ~60 por mês em lote |
+| 2026-11-27 | Escolher "sou procurador da empresa" já na configuração inicial e em Configurações → Certificado digital, com uma empresa só; desligado na hospedagem por `EMISSOR_PROCURACAO` | Pedido do Iuri: numa instalação própria não dava para começar como procurador; na hospedagem liga quando ele pedir |
 | 2026-11-22 | Logo nova: três folhas em lote (#B3E0F3, #66C1E7, #0098D7) com a grade vazada atravessando as três e o canto dobrado preto (claro no escuro); `logo.svg`, `Logo` em `ui.tsx`, `sw.js`, `favicon.png` e `docs/img/logo.png` | Pedido do Iuri: a anterior parecia básica; conceito gerado no Higgsfield e redesenhado à mão |
+| 2026-11-26 | Terceiro leiaute (`v1_01_nt009_20261124`) só para a homologação desde 25/11; produção segue no pacote de 20/10 a partir de 01/12 | A Produção Restrita trocou o pacote em 25/11 (indDest obrigatório em infDPS) e a DPS antiga passou a ser recusada; não há pacote de produção publicado para saber qual vale em 01/12 |
+| 2026-11-26 | Homologação de volta ao pacote de 20/10 | A Produção Restrita recusou indDest em infDPS (E1235) numa instância de cliente: o pacote de 24/11 ainda não vale lá |
+| 2026-11-28 | Consulta `/dps` repetida só com os 42 dígitos quando a Sefin responde E2400 | A Produção Restrita passou a recusar o Id com "DPS" na consulta (checagem diária, só leitura); sem isso uma nota emitida com a resposta perdida ficaria como recusada |
+| 2026-11-27 | Homologação no pacote de 24/11 e, num E1235 sobre o indDest, a mesma DPS reenviada no outro pacote da NT 009 (homologação e produção) | Horas depois a Produção Restrita passou a exigir o indDest: a Sefin troca de pacote sem aviso, e acertar a versão a cada troca deixa os clientes parados |
 | 2026-10-22 | Cada PR (do próprio repositório) publica a imagem `:pr-N` e move a `:dev`, que cada release também move; a instância `teste` da hospedagem segue a `:dev` (canal dev do painel) | Pedido do Iuri: conferir mudanças de tela na instância de testes antes de publicar a release para os clientes |

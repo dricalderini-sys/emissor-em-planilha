@@ -7,6 +7,42 @@ que recusa publicar uma versão sem seção aqui. Uma seção por versão, a mai
 sem nomes de código, PR ou leiaute.
 -->
 
+## 0.23.1 (30/11/2026)
+
+- Virada do leiaute da NFS-e em produção (01/12): se a Sefin recusar a nota pelo leiaute, o sistema reenvia a mesma nota no leiaute que ela aceita, sem você precisar fazer nada.
+
+## 0.23.0 (30/11/2026)
+
+- Nota avulsa: dá para emitir sem tomador ("Onde está o tomador?" → Não informado).
+- Tabela: linha sem CNPJ/CPF e sem nome sai sem tomador, com aviso para confirmar antes de emitir.
+- Certificado recusado pela Sefin ou pelo Ambiente Nacional agora aparece com essa mensagem, em vez de "a conexão caiu".
+
+## 0.22.0 (29/11/2026)
+
+- Emissão: quando a Sefin muda o leiaute sem aviso, o sistema reenvia a nota no formato certo sozinho.
+- Emissão: a conferência de uma nota cuja resposta se perdeu voltou a funcionar na homologação.
+- Suporte: a conversa abre nas últimas mensagens, separa os dias e envia com Enter.
+- Fim do teste grátis: o cadastro do cartão é feito direto na página de pagamento.
+- Instalação no seu computador: dá para começar como procurador da empresa já na configuração inicial.
+
+## 0.21.1 (26/11/2026)
+
+- Depois de uma atualização, uma aba que ficou aberta recarrega sozinha ao abrir a tabela, em vez de mostrar um erro.
+
+## 0.21.0 (26/11/2026)
+
+- Avisos: um sino no topo mostra as novidades e os avisos importantes da hospedagem.
+- Suporte: um ícone de conversa no topo abre um chat direto com o suporte. A resposta fica guardada e aparece na próxima vez que você abrir o sistema.
+
+## 0.20.3 (26/11/2026)
+
+- Homologação: as notas de teste voltam ao leiaute que a Produção Restrita aceita (a Sefin recusava as da 0.20.2).
+- Integrações: a documentação da API ganhou exemplos e a explicação de cada campo.
+
+## 0.20.2 (26/11/2026)
+
+- Homologação: as notas seguem o leiaute novo da Produção Restrita, publicado em 25/11/2026 (sem ele a Sefin recusava as notas de teste).
+
 ## 0.20.1 (25/11/2026)
 
 - Emissões: o Excel pode sair só com as notas marcadas ("Excel das selecionadas").

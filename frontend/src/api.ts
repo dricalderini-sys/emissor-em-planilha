@@ -111,6 +111,8 @@ export interface CertificadoInfo {
   vencido: boolean;
   aviso?: string;
   erro?: string;
+  /** Forma de acesso da empresa depois de guardar o certificado (POST /api/certificado). */
+  acesso?: AcessoEmpresa;
 }
 
 export interface Status {
@@ -126,6 +128,8 @@ export interface Status {
   lote_em_andamento: string | null;
   empresa: { id: number; nome: string | null; cnpj: string | null; acesso: AcessoEmpresa };
   varias_empresas: boolean;
+  /** Emitir com o certificado de um procurador está liberado nesta instalação? */
+  procuracao_permitida: boolean;
 }
 
 /** certificado = A1 da própria empresa; procuracao = certificado de outro CNPJ/CPF com procuração eletrônica. */
@@ -196,6 +200,8 @@ export interface Sessao {
   url_assinatura: string | null;
   /** Hospedagem: WhatsApp do suporte (só dígitos, com o 55); null na instalação própria. */
   whatsapp_suporte?: string | null;
+  /** Hospedagem: avisos e conversa com o suporte (painel da hospedagem); false na instalação própria. */
+  suporte?: boolean;
   recuperacao_email: boolean;
   /** Preferências de tela do usuário (valem em qualquer navegador). */
   preferencias?: Preferencias;
@@ -208,6 +214,8 @@ export interface Preferencias {
   aviso_2fa_dispensado?: boolean;
   /** Ordem das colunas da tabela de notas (arrastando o título). */
   colunas_tabela?: ColunaTabela[];
+  /** Largura (px) de cada coluna da tabela que o usuário arrastou; `null` volta às de fábrica. */
+  larguras_colunas_tabela?: Record<string, number> | null;
 }
 
 export interface Usuario {

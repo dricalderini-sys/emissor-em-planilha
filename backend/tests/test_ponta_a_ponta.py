@@ -238,9 +238,14 @@ def _fluxo_api_v1(api, sim) -> None:
     import hmac
     import json as json_
 
+    from emissor.api import docs_v1
     from emissor.services import webhooks
 
     recebidos: list[httpx.Request] = []
+
+    def mesmas_chaves(resposta: dict, exemplo: dict) -> None:
+        """Os exemplos de /api/v1/docs têm de ter as mesmas chaves das respostas de verdade."""
+        assert set(resposta) == set(exemplo), (sorted(set(resposta) ^ set(exemplo)), resposta)
 
     def destino(req: httpx.Request) -> httpx.Response:
         recebidos.append(req)
@@ -266,9 +271,25 @@ def _fluxo_api_v1(api, sim) -> None:
         assert anonimo.get("/api/status", headers=h).status_code == 401
         assert anonimo.get("/api/v1/openapi.json").status_code == 200
         assert anonimo.get("/api/v1/docs").status_code == 200
+        doc = anonimo.get("/api/v1/openapi.json").json()
+    for caminho, ops in doc["paths"].items():
+        for metodo, op in ops.items():
+            sucesso = next(v for k, v in op["responses"].items() if k.startswith("2"))
+            tipos = sucesso.get("content", {})
+            assert op.get("description") or caminho.endswith(("/xml", "/pdf")) or metodo == "get", (metodo, caminho)
+            assert any("example" in t or "examples" in t for t in tipos.values()) or caminho.endswith(
+                ("/xml", "/pdf")
+            ), f"{metodo} {caminho} sem exemplo de resposta"
+            if "requestBody" in op:
+                assert "examples" in op["requestBody"]["content"]["application/json"], f"{metodo} {caminho}"
+    assert set(doc["webhooks"]) == set(webhooks.EVENTOS)
+    exemplo = doc["paths"]["/api/v1/notas"]["post"]["responses"]["202"]["content"]["application/json"]["example"]
+    assert exemplo["numero_nfse"] is None  # o FastAPI tira as chaves None; docs_v1.ajustar põe de volta
+    assert "HTTPValidationError" not in str(doc)
 
     emp = ok(api.get("/api/v1/empresa", headers=h)).json()
     assert emp["pronta_para_emitir"] is True and emp["ambiente_token"] == "homologacao", emp
+    mesmas_chaves(emp, docs_v1.EMPRESA)
     ok(api.get("/api/v1/tributacoes", headers=h))
 
     wh = ok(
@@ -288,17 +309,21 @@ def _fluxo_api_v1(api, sim) -> None:
     nota = {"documento": TOMADOR_CPF, "nome": "P", "valor": "7,50", "descricao": "Cobrança {mes}"}
     v = ok(api.post("/api/v1/notas/validar", json=nota, headers=h)).json()
     assert v["pode_emitir"] is True, v
+    mesmas_chaves(v, docs_v1.VALIDACAO_OK)
     criada = ok(api.post("/api/v1/notas", json=nota | {"referencia_externa": "cob_1"}, headers=h), 202).json()
     assert criada["status"] == "pendente" and criada["repetida"] is False
+    mesmas_chaves(criada, docs_v1.NOTA_PENDENTE | {"repetida": False})
     repetida = ok(api.post("/api/v1/notas", json=nota, headers=h | {"Idempotency-Key": "cob_1"})).json()
     assert repetida["id"] == criada["id"] and repetida["repetida"] is True
     api.worker.processar_lote(criada["lote_id"])
     n = ok(api.get(f"/api/v1/notas/{criada['id']}", headers=h)).json()
     assert n["status"] == "autorizada" and n["numero_nfse"] and n["origem"].startswith("api:"), n
+    mesmas_chaves(n, docs_v1.NOTA_AUTORIZADA)
     ok(api.get(f"/api/v1/notas/{n['id']}/xml", headers=h))
     assert ok(api.get(f"/api/v1/notas/{n['id']}/pdf", headers=h)).content.startswith(b"%PDF")
     lista = ok(api.get("/api/v1/notas", params={"referencia_externa": "cob_1"}, headers=h)).json()
     assert [i["id"] for i in lista["itens"]] == [n["id"]]
+    mesmas_chaves(lista, {"itens": [], "total": 0, "pagina": 1, "por_pagina": 50})
 
     lote = ok(
         api.post(
@@ -308,6 +333,7 @@ def _fluxo_api_v1(api, sim) -> None:
         ),
         202,
     ).json()
+    mesmas_chaves(lote, docs_v1.LOTE)
     ok(api.post("/api/v1/lotes", json={"notas": [nota | {"referencia_externa": "cob_2"}]}, headers=h), 409)
     api.worker.processar_lote(lote["id"])
     assert ok(api.get(f"/api/v1/lotes/{lote['id']}", headers=h)).json()["contagem"] == {"autorizada": 2}
@@ -321,6 +347,7 @@ def _fluxo_api_v1(api, sim) -> None:
         esperado = hmac.new(segredo.encode(), f"{t}.{r.content.decode()}".encode(), hashlib.sha256).hexdigest()
         assert hmac.compare_digest(v1, esperado)
         assert json_.loads(r.content)["id"] == r.headers["X-Emissor-Entrega"]
+        mesmas_chaves(json_.loads(r.content), docs_v1.EVENTO_WEBHOOK)
     entregas = ok(api.get(f"/api/integracoes/webhooks/{wh['id']}/entregas")).json()
     assert {e["status"] for e in entregas} == {"entregue"}
     ok(api.post(f"/api/integracoes/entregas/{entregas[0]['id']}/reenviar"))
@@ -335,14 +362,18 @@ def _fluxo_api_v1(api, sim) -> None:
         )
     ).json()
     assert c["status"] == "cancelada"
+    mesmas_chaves(c, docs_v1.NOTA_AUTORIZADA | {"aviso": None})
     ok(api.put(f"/api/v1/clientes/{TOMADOR_CPF}", json={"nome": "Pessoa Teste"}, headers=h))
-    assert ok(api.get(f"/api/v1/clientes/{TOMADOR_CPF}", headers=h)).json()["nome"] == "Pessoa Teste"
+    cli = ok(api.get(f"/api/v1/clientes/{TOMADOR_CPF}", headers=h)).json()
+    assert cli["nome"] == "Pessoa Teste"
+    mesmas_chaves(cli, docs_v1.CLIENTE)
     w = ok(
         api.post(
             "/api/v1/webhooks", json={"url": "https://exemplo.com.br/x", "eventos": ["nota.cancelada"]}, headers=h
         ),
         201,
     ).json()
+    mesmas_chaves(w, docs_v1.WEBHOOK | {"segredo": ""})
     assert [x["id"] for x in ok(api.get("/api/v1/webhooks", headers=h)).json()] == [w["id"]]
     ok(api.delete(f"/api/v1/webhooks/{w['id']}", headers=h))
 
@@ -995,6 +1026,95 @@ def test_rejeicao_queda_e_certificado_recusado(api, sim, pfx_bytes, nfse_exemplo
     assert [e["status"] for e in lote["emissoes"]] == ["erro", "nao_enviada", "nao_enviada"]
 
 
+def test_consulta_da_dps_so_com_os_42_digitos(api, sim, pfx_bytes, nfse_exemplo_bytes):
+    """Desde 28/11/2026 a Produção Restrita recusa o Id com "DPS" na consulta /dps (E2400): a nota cuja resposta se
+    perdeu continua sendo recuperada pela consulta, sem ser enviada de novo."""
+    _onboarding(api, pfx_bytes, nfse_exemplo_bytes)
+    sim.dps_sem_prefixo = True
+    sim.cair_apos_processar = 1
+    ids = _linhas(api, [{"nome": "A", "documento": TOMADOR_CNPJ, "valor": "10", "descricao": "a"}])
+    e = _emitir(api, ids)["emissoes"][0]
+    assert e["status"] == "autorizada", e
+    assert len(sim.notas) == 1
+    _conferir_nota(api, sim, e, documento=TOMADOR_CNPJ, valor="10.00")
+
+
+def test_sefin_troca_o_pacote_da_nt009(api, sim, pfx_bytes, nfse_exemplo_bytes):
+    """A Produção Restrita recusou o indDest em infDPS em 26/11/2026 de manhã e passou a exigi-lo à tarde (E1235):
+    a DPS é montada de novo no outro pacote e reenviada, com o mesmo Id, sem a pessoa ver a recusa."""
+    _onboarding(api, pfx_bytes, nfse_exemplo_bytes)
+    ids = _linhas(api, [{"nome": "A", "documento": TOMADOR_CNPJ, "valor": "10", "descricao": "a"}])
+    for pacote, com_inddest in (("v1_01_nt009", False), ("v1_01_nt009_20261124", True)):
+        sim.pacote_nt009 = pacote
+        antes = len(sim.dps_recebidas)
+        e = _emitir(api, ids)["emissoes"][0]
+        _conferir_nota(api, sim, e, documento=TOMADOR_CNPJ, valor="10.00")
+        enviadas = sim.dps_recebidas[antes:]
+        assert len(enviadas) == 2, "uma recusa E1235 e um reenvio no outro pacote"
+        ids_dps = {etree.fromstring(d).find(f"{N}infDPS").get("Id") for d in enviadas}
+        assert len(ids_dps) == 1, "o reenvio é a mesma DPS (mesmo Id e número)"
+        gravada = etree.fromstring(enviadas[-1]).find(f"{N}infDPS")
+        assert (gravada.find(f"{N}indDest") is not None) is com_inddest
+        # a próxima nota já sai no pacote certo, sem recusa
+        antes = len(sim.dps_recebidas)
+        assert _emitir(api, ids)["contagem"] == {"autorizada": 1}
+        assert len(sim.dps_recebidas) == antes + 1
+    assert sum(r["erros"][0]["Codigo"] == "E1235" for r in sim.rejeicoes) == 2
+
+
+def test_producao_segue_o_pacote_que_a_sefin_aceita(api, sim, pfx_bytes, nfse_exemplo_bytes, monkeypatch):
+    """A produção passa à NT 009 em 01/12/2026 sem cronograma formal: se a Sefin de produção ainda estiver no leiaute
+    anterior (ou em outro pacote da NT 009), a mesma DPS vai de novo no pacote que ela aceita, e as próximas notas já
+    saem nele. Quando a Sefin troca depois, a recusa E1235 leva de volta à NT 009."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from emissor.nfse import constants
+
+    monkeypatch.setattr(constants, "INICIO_NT009_PRODUCAO", datetime(2026, 1, 1, tzinfo=ZoneInfo("America/Sao_Paulo")))
+    _onboarding(api, pfx_bytes, nfse_exemplo_bytes)
+    assert api.put("/api/config", json={"ambiente": "1", "proximo_ndps_producao": 700}).status_code == 200
+    ids = _linhas(api, [{"nome": "A", "documento": TOMADOR_CNPJ, "valor": "10", "descricao": "a"}])
+    for pacote, recusas in (("v1_01", 2), ("v1_01_nt009_20261124", 2), ("v1_01_nt009", 1)):
+        sim.pacote_producao = pacote
+        antes, rejeicoes = len(sim.dps_recebidas), len(sim.rejeicoes)
+        e = _emitir(api, ids)["emissoes"][0]
+        doc = _conferir_nota(api, sim, e, documento=TOMADOR_CNPJ, valor="10.00")
+        assert doc.dps("tpAmb") == "1"
+        enviadas = sim.dps_recebidas[antes:]
+        assert len({etree.fromstring(d).find(f"{N}infDPS").get("Id") for d in enviadas}) == 1, "sempre a mesma DPS"
+        assert len(sim.rejeicoes) - rejeicoes <= recusas
+        assert constants.leiaute(constants.Ambiente.PRODUCAO) == pacote
+        # a próxima nota já sai no pacote aceito, sem recusa
+        antes = len(sim.dps_recebidas)
+        assert _emitir(api, ids)["contagem"] == {"autorizada": 1}
+        assert len(sim.dps_recebidas) == antes + 1
+
+
+def test_recusa_de_esquema_em_todos_os_pacotes(api, sim, pfx_bytes, nfse_exemplo_bytes, monkeypatch):
+    """Nenhum pacote passa (E1235 por outro motivo): a recusa original fica na nota e o pacote não muda."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from emissor.nfse import constants
+
+    monkeypatch.setattr(constants, "INICIO_NT009_PRODUCAO", datetime(2026, 1, 1, tzinfo=ZoneInfo("America/Sao_Paulo")))
+    _onboarding(api, pfx_bytes, nfse_exemplo_bytes)
+    assert api.put("/api/config", json={"ambiente": "1"}).status_code == 200
+    ids = _linhas(api, [{"nome": "A", "documento": TOMADOR_CNPJ, "valor": "10", "descricao": "a"}])
+    import sys
+
+    sim.pacote_producao = "v1_01"
+    monkeypatch.setattr(
+        sys.modules[type(sim).__module__], "validar_dps", lambda dps, pasta=None: ["falha"] if pasta else []
+    )
+    e = _emitir(api, ids)["emissoes"][0]
+    assert e["status"] == "rejeitada"
+    assert "E1235" in str(e["erro"])
+    assert constants.leiaute(constants.Ambiente.PRODUCAO) == constants.LEIAUTE_NT009
+    assert len(sim.dps_recebidas) == 3, "um envio por pacote"
+
+
 def test_producao_usa_outro_endereco_e_outra_numeracao(api, sim, pfx_bytes, nfse_exemplo_bytes):
     _onboarding(api, pfx_bytes, nfse_exemplo_bytes)
     ids = [ln["id"] for ln in api.get("/api/tabela").json()["linhas"]]
@@ -1397,6 +1517,7 @@ def test_todas_as_rotas(api, sim, chamadas, pfx_bytes, nfse_exemplo_bytes):
     ok(api.post("/api/auth/entrar", json={"email": ADMIN_EMAIL, "senha": ADMIN_SENHA}))
     ok(api.post("/api/auth/primeiro-acesso", json={"email": "x@x.com", "senha": "outra-senha-123"}), 409)
     ok(api.post("/api/auth/esqueci", json={"email": ADMIN_EMAIL}), 404)  # sem e-mail configurado
+    ok(api.get("/api/suporte/passe"), 404)  # avisos e conversa só na hospedagem
 
     # Conta: senha e 2FA
     nova = ADMIN_SENHA + "-nova"
@@ -1412,6 +1533,11 @@ def test_todas_as_rotas(api, sim, chamadas, pfx_bytes, nfse_exemplo_bytes):
     assert prefs.json() == {"aviso_2fa_dispensado": True, "colunas_tabela": colunas}
     ok(api.put("/api/auth/preferencias", json={"colunas_tabela": ["nome"]}))  # incompleta: ignorada
     assert ok(api.get("/api/auth/sessao")).json()["preferencias"]["colunas_tabela"] == colunas
+    larguras = {"valor": 200, "loc:iptu": 30, "descricao": 5000, "x y": 100, "nome": "largo"}
+    prefs = ok(api.put("/api/auth/preferencias", json={"larguras_colunas_tabela": larguras})).json()
+    assert prefs["larguras_colunas_tabela"] == {"valor": 200, "loc:iptu": 70, "descricao": 900}
+    prefs = ok(api.put("/api/auth/preferencias", json={"larguras_colunas_tabela": None})).json()
+    assert "larguras_colunas_tabela" not in prefs
 
     # Usuários e convite
     convite = ok(api.post("/api/usuarios", json={"email": "op@exemplo.com.br", "nome": "Op"})).json()

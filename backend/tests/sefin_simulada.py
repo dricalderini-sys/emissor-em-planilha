@@ -133,6 +133,13 @@ class SefinSimulada:
         self.fora_do_ar: bool = False  # 503 em tudo
         # (município, cTribNac) que a prefeitura não administra: E0312 na emissão e nada na parametrização.
         self.servicos_nao_administrados: set[tuple[str, str]] = set()
+        # pacote da NT 009 que a "Sefin" usa (None = aceita qualquer um): com outro, recusa com o E1235 real
+        self.pacote_nt009: str | None = None
+        # pasta do XSD que a "Sefin" de produção usa (None = a do documento): fora dela, recusa com E1235, como a
+        # produção faria se não passasse à NT 009 em 01/12/2026
+        self.pacote_producao: str | None = None
+        # consulta /dps só com os 42 dígitos (como a Produção Restrita desde 28/11/2026): o Id com "DPS" dá E2400
+        self.dps_sem_prefixo: bool = False
         # (município, cTribNac) → cTribMun: a prefeitura cadastrou o serviço só com o desdobramento municipal
         # (06.04.01.604 em Barretos, ADN real em 25/11/2026): ``.000`` responde 404 e outro desdobramento também.
         self.so_desdobramento: dict[tuple[str, str], str] = {}
@@ -169,11 +176,18 @@ class SefinSimulada:
     def _sefin(self, req: httpx.Request, path: str, cert: Certificado, tp_amb: str) -> httpx.Response:
         if req.method == "POST" and path == "/nfse":
             return self._emitir(req, cert, tp_amb)
-        if m := re.fullmatch(r"/dps/(DPS\w{42})", path):
-            chave = self.por_dps.get(m.group(1))
+        if m := re.fullmatch(r"/dps/(DPS)?(\w{42})", path):
+            if self.dps_sem_prefixo and m.group(1):
+                erro = {
+                    "codigo": "E2400",
+                    "descricao": "Identificador mal formado. O ID da DPS deve conter 42 números.",
+                }
+                return httpx.Response(400, json={"tipoAmbiente": int(tp_amb), "erro": erro})
+            id_dps = "DPS" + m.group(2)
+            chave = self.por_dps.get(id_dps)
             if chave is None or self.notas[chave].tp_amb != tp_amb:
                 return httpx.Response(404, json={"erro": [{"codigo": "SIM404", "descricao": "DPS não encontrada"}]})
-            return httpx.Response(200, json={"chaveAcesso": chave, "idDps": m.group(1)})
+            return httpx.Response(200, json={"chaveAcesso": chave, "idDps": id_dps})
         if req.method == "GET" and (m := re.fullmatch(r"/nfse/(\w{50})", path)):
             nota = self.notas.get(m.group(1))
             if nota is None or nota.tp_amb != tp_amb:
@@ -195,9 +209,39 @@ class SefinSimulada:
         self.rejeicoes.append(corpo)
         return httpx.Response(status, json=corpo)
 
+    def _conferir_pacote(self, dps: bytes) -> httpx.Response | None:
+        """E1235 como a Produção Restrita deu em 26/11/2026 (indDest recusado) e em 27/11/2026 (indDest exigido)."""
+        if self.pacote_nt009 is None:
+            return None
+        tem = etree.fromstring(dps).find(f"{N}infDPS/{N}indDest") is not None
+        quer = self.pacote_nt009 == "v1_01_nt009_20261124"
+        if tem == quer:
+            return None
+        ns = "in namespace 'http://www.sped.fazenda.gov.br/nfse'"
+        if quer:
+            comp = f"The element 'infDPS' {ns} has invalid child element 'serv' {ns}. List of possible elements expected: 'indDest' {ns}."
+        else:
+            comp = f"The element 'infDPS' {ns} has invalid child element 'indDest' {ns}. List of possible elements expected: 'interm, serv' {ns}."
+        corpo = {"erros": [{"Codigo": "E1235", "Descricao": "Falha no esquema XML do DF-e.", "Complemento": comp}]}
+        self.rejeicoes.append(corpo)
+        return httpx.Response(400, json=corpo)
+
     def _emitir(self, req: httpx.Request, cert: Certificado, tp_amb: str) -> httpx.Response:
         dps = ungzip_b64(json.loads(req.content)["dpsXmlGZipB64"])
         self.dps_recebidas.append(dps)
+        recusa = self._conferir_pacote(dps)
+        if recusa:
+            return recusa
+        if tp_amb == "1" and self.pacote_producao:
+            erros = validar_dps(dps, self.pacote_producao)
+            if erros:
+                corpo = {
+                    "erros": [
+                        {"Codigo": "E1235", "Descricao": "Falha no esquema XML do DF-e.", "Complemento": str(erros[0])}
+                    ]
+                }
+                self.rejeicoes.append(corpo)
+                return httpx.Response(400, json=corpo)
         problema = self._conferir_documento(dps, cert, "infDPS", validar_dps)
         if problema:
             return self._rejeitar(*problema)

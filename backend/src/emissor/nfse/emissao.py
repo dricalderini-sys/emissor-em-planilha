@@ -26,7 +26,7 @@ from lxml import etree
 from emissor import config
 from emissor.nfse.certificate import Certificado
 from emissor.nfse.client import SefinClient
-from emissor.nfse.constants import NS_NFSE
+from emissor.nfse.constants import NS_NFSE, leiaute
 from emissor.nfse.dps_builder import build_dps, to_bytes
 from emissor.nfse.errors import MensagemSefin, SefinError, TipoErro, dica_xsd
 from emissor.nfse.models import DpsInput
@@ -65,7 +65,7 @@ def preparar_dps(inp: DpsInput, cert: Certificado) -> tuple[str, bytes]:
     dps = build_dps(inp)
     id_dps = dps[0].get("Id")
     assinada = assinar(dps, cert)
-    erros = validar_dps(assinada)
+    erros = validar_dps(assinada, leiaute(inp.ambiente, inp.dh_emi))
     if erros:
         raise SefinError(
             TipoErro.VALIDACAO_LOCAL,
@@ -73,6 +73,13 @@ def preparar_dps(inp: DpsInput, cert: Certificado) -> tuple[str, bytes]:
             [MensagemSefin(codigo="XSD", descricao=str(e), dica=dica_xsd(str(e))) for e in erros],
         )
     return id_dps, to_bytes(assinada)
+
+
+def recusa_do_pacote(err: SefinError) -> bool:
+    """A Sefin recusou a DPS por falha de esquema (E1235): ela está em outro pacote que o enviado (a Produção Restrita
+    trocou o indDest de lugar em 26 e 27/11/2026; a produção passa à NT 009 em 01/12/2026, sem cronograma formal).
+    Nada foi registrado, então a mesma DPS pode ir de novo nos outros pacotes (``pacotes_alternativos``)."""
+    return err.tipo is TipoErro.REJEICAO and any(m.codigo == "E1235" for m in err.mensagens)
 
 
 def enviar_dps(
